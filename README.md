@@ -38,7 +38,7 @@ Registered myhost
 Ping URL: https://monitor.example.com/ping/THE_API_KEY
 
 Cron on the monitored host (every 5 min):
-*/5 * * * * curl -fsS https://monitor.example.com/ping/THE_API_KEY >/dev/null
+*/5 * * * * curl -fsS -A monitor/myhost https://monitor.example.com/ping/THE_API_KEY >/dev/null
 ```
 
 Paste that cron line into the monitored host's crontab. `THRESHOLD_MIN` must be

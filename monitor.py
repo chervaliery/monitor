@@ -95,7 +95,7 @@ def register(name):
     c.close()
     url = "%s/ping/%s" % (config.SERVER_NAME.rstrip("/"), key)
     print("Registered %s\nPing URL: %s\n\nCron on the monitored host (every 5 min):\n"
-          "*/5 * * * * curl -fsS %s >/dev/null" % (name, url, url))
+          "*/5 * * * * curl -fsS -A monitor/%s %s >/dev/null" % (name, url, name, url))
 
 
 def remove(name):
