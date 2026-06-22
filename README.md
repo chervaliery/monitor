@@ -13,26 +13,38 @@ venv/bin/pip install -r requirements.txt
 cp config.example.py config.py        # then edit it
 ```
 
-Edit `config.py`: Mailjet API key/secret, `MAIL_FROM` (a Mailjet-validated
-sender), `MAIL_TO`, `DB_PATH` (absolute), and `THRESHOLD_MIN`.
+Create the MariaDB database and user (tables are created on first run):
+
+```sql
+CREATE DATABASE monitor;
+CREATE USER 'monitor'@'localhost' IDENTIFIED BY 'change-me';
+GRANT ALL PRIVILEGES ON monitor.* TO 'monitor'@'localhost';
+```
+
+Edit `config.py`: `SERVER_NAME` (public base URL), the `DB_*` credentials,
+Mailjet API key/secret, `MAIL_FROM` (a Mailjet-validated sender), `MAIL_TO`,
+and `THRESHOLD_MIN`.
 
 ## Register a monitored system
 
 ```sh
 venv/bin/python monitor.py register myhost
-# prints the API key and ping path — copy the key, it is only shown here
 ```
 
-Other admin commands: `list`, `remove <name>`, `check`, `demo` (self-test).
+This prints the full ping URL and a ready-to-paste cron line, e.g.:
 
-## On the monitored host — the heartbeat cron
+```
+Registered myhost
+Ping URL: https://monitor.example.com/ping/THE_API_KEY
 
-`THRESHOLD_MIN` must be larger than this interval. Example: ping every 5 min,
-threshold 10.
-
-```cron
+Cron on the monitored host (every 5 min):
 */5 * * * * curl -fsS https://monitor.example.com/ping/THE_API_KEY >/dev/null
 ```
+
+Paste that cron line into the monitored host's crontab. `THRESHOLD_MIN` must be
+larger than the ping interval (default: ping every 5 min, threshold 10).
+
+Other admin commands: `list`, `remove <name>`, `check`, `demo` (self-test).
 
 ## On the server — the detector cron
 
@@ -63,13 +75,14 @@ sudo apt install libapache2-mod-wsgi-py3 && sudo a2enmod wsgi
 </VirtualHost>
 ```
 
-`www-data` must be able to read/write `DB_PATH` (and the cron user must use the
-same path). HTTPS is terminated by Apache — keep API keys off plain HTTP.
+Both the WSGI process (`www-data`) and the cron user read the same `config.py`,
+so they share one MariaDB. HTTPS is terminated by Apache — keep API keys off
+plain HTTP.
 
 ## How it works
 
-- SQLite (`DB_PATH`): `systems` (name, api_key, last_seen, status) and `events`
-  (transition log). Stdlib `sqlite3`, no ORM.
+- MariaDB (`DB_*` in config): `systems` (name, api_key, last_seen, status) and
+  `events` (transition log). PyMySQL, no ORM.
 - A fresh `register` sets `last_seen = now`, so a not-yet-pinged host gets one
   grace window before it can be marked down.
 - `check` flips `up→down` when silent past threshold and `down→up` when a poll

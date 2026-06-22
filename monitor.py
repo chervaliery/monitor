@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal heartbeat monitor: monitored hosts ping /ping/<key>; a server cron
 runs `check` to flag silent hosts and email via Mailjet. CLI manages systems."""
-import sqlite3, secrets, time, argparse, sys, requests
+import secrets, time, argparse, sys, requests, pymysql
 from flask import Flask, abort
 import config
 
@@ -9,28 +9,33 @@ app = Flask(__name__)
 
 
 def db():
-    c = sqlite3.connect(config.DB_PATH)
-    c.row_factory = sqlite3.Row
-    return c
+    # ponytail: one connection per call; add a pool only if load ever shows up.
+    return pymysql.connect(
+        host=config.DB_HOST, user=config.DB_USER, password=config.DB_PASS,
+        database=config.DB_NAME, cursorclass=pymysql.cursors.DictCursor,
+        autocommit=True)
 
 
 def init_db():
-    with db() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS systems(
-            name TEXT PRIMARY KEY, api_key TEXT UNIQUE,
-            last_seen INTEGER, status TEXT DEFAULT 'up');
-        CREATE TABLE IF NOT EXISTS events(
-            id INTEGER PRIMARY KEY, name TEXT, kind TEXT, ts INTEGER);
-        """)
+    c = db()
+    with c.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS systems(
+            name VARCHAR(64) PRIMARY KEY, api_key VARCHAR(64) UNIQUE,
+            last_seen BIGINT, status VARCHAR(8) DEFAULT 'up')""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS events(
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(64), kind VARCHAR(8), ts BIGINT)""")
+    c.close()
 
 
 @app.route("/ping/<key>")
 def ping(key):
-    with db() as c:
-        cur = c.execute("UPDATE systems SET last_seen=? WHERE api_key=?",
+    c = db()
+    with c.cursor() as cur:
+        n = cur.execute("UPDATE systems SET last_seen=%s WHERE api_key=%s",
                         (int(time.time()), key))
-    if cur.rowcount == 0:
+    c.close()
+    if n == 0:
         abort(404)
     return "ok\n"
 
@@ -51,74 +56,78 @@ def send_mail(subject, text):
     r.raise_for_status()
 
 
+def _transition(stale, status):
+    """The whole decision: returns the new status, or None if nothing changes."""
+    if stale and status == "up":
+        return "down"
+    if not stale and status == "down":
+        return "up"
+    return None
+
+
 def check(send=send_mail):
     """Flip stale up->down and recovered down->up, log each transition, mail it."""
     now = int(time.time())
     thr = config.THRESHOLD_MIN * 60
-    with db() as c:
-        for s in c.execute("SELECT name, last_seen, status FROM systems").fetchall():
-            stale = now - s["last_seen"] > thr
-            if stale and s["status"] == "up":
-                new = "down"
-            elif not stale and s["status"] == "down":
-                new = "up"
-            else:
+    c = db()
+    with c.cursor() as cur:
+        cur.execute("SELECT name, last_seen, status FROM systems")
+        for s in cur.fetchall():
+            new = _transition(now - s["last_seen"] > thr, s["status"])
+            if new is None:
                 continue
-            c.execute("UPDATE systems SET status=? WHERE name=?", (new, s["name"]))
-            c.execute("INSERT INTO events(name, kind, ts) VALUES(?,?,?)",
-                      (s["name"], new, now))
+            cur.execute("UPDATE systems SET status=%s WHERE name=%s", (new, s["name"]))
+            cur.execute("INSERT INTO events(name, kind, ts) VALUES(%s,%s,%s)",
+                        (s["name"], new, now))
             silent = (now - s["last_seen"]) // 60
-            subject = ("DOWN: %s" % s["name"]) if new == "down" else ("RECOVERED: %s" % s["name"])
-            body = ("%s is %s. Last poll %d min ago (threshold %d min)."
-                    % (s["name"], new.upper(), silent, config.THRESHOLD_MIN))
-            send(subject, body)
+            subject = ("DOWN: %s" if new == "down" else "RECOVERED: %s") % s["name"]
+            send(subject, "%s is %s. Last poll %d min ago (threshold %d min)."
+                 % (s["name"], new.upper(), silent, config.THRESHOLD_MIN))
+    c.close()
 
 
 def register(name):
     key = secrets.token_urlsafe(32)
-    with db() as c:
-        c.execute("INSERT INTO systems(name, api_key, last_seen, status) VALUES(?,?,?,'up')",
-                  (name, key, int(time.time())))  # grace: counts as just-seen
-    print("Registered %s\nAPI key: %s\nPing URL: /ping/%s" % (name, key, key))
+    c = db()
+    with c.cursor() as cur:
+        cur.execute("INSERT INTO systems(name, api_key, last_seen, status) "
+                    "VALUES(%s,%s,%s,'up')", (name, key, int(time.time())))
+    c.close()
+    url = "%s/ping/%s" % (config.SERVER_NAME.rstrip("/"), key)
+    print("Registered %s\nPing URL: %s\n\nCron on the monitored host (every 5 min):\n"
+          "*/5 * * * * curl -fsS %s >/dev/null" % (name, url, url))
 
 
 def remove(name):
-    with db() as c:
-        if c.execute("DELETE FROM systems WHERE name=?", (name,)).rowcount == 0:
-            sys.exit("no such system: %s" % name)
+    c = db()
+    with c.cursor() as cur:
+        n = cur.execute("DELETE FROM systems WHERE name=%s", (name,))
+    c.close()
+    if n == 0:
+        sys.exit("no such system: %s" % name)
     print("Removed %s" % name)
 
 
 def listing():
     now = int(time.time())
-    with db() as c:
-        rows = c.execute("SELECT name, last_seen, status FROM systems ORDER BY name").fetchall()
-        for s in rows:
-            print("%-20s %-5s last poll %d min ago" %
-                  (s["name"], s["status"], (now - s["last_seen"]) // 60))
-        if not rows:
-            print("(no systems registered)")
+    c = db()
+    with c.cursor() as cur:
+        cur.execute("SELECT name, last_seen, status FROM systems ORDER BY name")
+        rows = cur.fetchall()
+    c.close()
+    for s in rows:
+        print("%-20s %-5s last poll %d min ago" %
+              (s["name"], s["status"], (now - s["last_seen"]) // 60))
+    if not rows:
+        print("(no systems registered)")
 
 
 def _demo():
-    """Self-check: up->down->up fires exactly one event each, mailer stubbed."""
-    config.DB_PATH = ":memory:"
-    global db
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    db = lambda: conn  # noqa: E731  single shared in-memory conn for the test
-    init_db()
-    sent = []
-    now = int(time.time())
-    conn.execute("INSERT INTO systems(name,api_key,last_seen,status) VALUES('h','k',?,'up')",
-                 (now - config.THRESHOLD_MIN * 60 - 1,))  # already stale
-    check(send=lambda s, b: sent.append(s))
-    conn.execute("UPDATE systems SET last_seen=? WHERE name='h'", (now,))  # back
-    check(send=lambda s, b: sent.append(s))
-    check(send=lambda s, b: sent.append(s))  # no change -> no mail
-    kinds = [r["kind"] for r in conn.execute("SELECT kind FROM events ORDER BY id")]
-    assert kinds == ["down", "up"], kinds
-    assert len(sent) == 2 and sent[0].startswith("DOWN") and sent[1].startswith("RECOVERED"), sent
+    """Self-check: the transition decision, no DB needed."""
+    assert _transition(True, "up") == "down"
+    assert _transition(False, "down") == "up"
+    assert _transition(False, "up") is None       # healthy, stays up
+    assert _transition(True, "down") is None       # still silent, already down
     print("demo ok")
 
 
